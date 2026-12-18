@@ -912,7 +912,7 @@ async function doPrReview(
     .filter((c) => c.body && !isFromForge(c.user?.login))
     .map((c) => ({ user: c.user?.login ?? 'user', body: c.body! }));
 
-  const ws = await (deps.workspace ?? realWorkspace).clone({ owner: args.owner, repo: args.repo, ref: prRes.data.head.ref }, token);
+  const ws = await (deps.workspace ?? realWorkspace).clone({ owner: args.owner, repo: args.repo, ref: prRes.data.head.ref, pullNumber: args.pullNumber }, token);
   try {
     const initialContent = await buildReviewContent(
       { number: args.pullNumber, title: prRes.data.title, body: prRes.data.body },
@@ -1097,7 +1097,7 @@ async function doPrFollowup(
   const headRef = pr.data.head.ref;
 
   const wsOps = deps.workspace ?? realWorkspace;
-  const ws = await wsOps.clone({ owner: args.owner, repo: args.repo, ref: headRef }, token);
+  const ws = await wsOps.clone({ owner: args.owner, repo: args.repo, ref: headRef, pullNumber: args.pullNumber }, token);
   try {
     const repoMap = await buildRepoMap(ws.dir);
     const result = await runAgent({

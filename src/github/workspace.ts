@@ -9,6 +9,16 @@ export interface RepoRef {
   repo: string;
   /** Default branch to base work on (for fix mode) or the head ref (for review). */
   ref: string;
+  /**
+   * For a pull request: check out `refs/pull/<n>/head` instead of `ref`.
+   *
+   * The head branch of a PR opened from a fork does not exist in the base
+   * repository, so cloning it by name fails with "Remote branch not found"
+   * and the review dies before its first turn - silently, with no comment and
+   * no check run. GitHub keeps `refs/pull/<n>/head` in the base repository for
+   * every pull request, fork or not.
+   */
+  pullNumber?: number;
 }
 
 export interface Workspace {
@@ -33,13 +43,17 @@ export function authCloneUrl(owner: string, repo: string, token: string): string
 export async function cloneRepo(repoRef: RepoRef, token: string): Promise<Workspace> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `forge-ws-${repoRef.repo}-`));
   const git = simpleGit();
-  await git.clone(authCloneUrl(repoRef.owner, repoRef.repo, token), dir, [
-    '--depth',
-    '50',
-    '--branch',
-    repoRef.ref,
-  ]);
+  const pull = pullRefspec(repoRef.pullNumber);
+  await git.clone(
+    authCloneUrl(repoRef.owner, repoRef.repo, token),
+    dir,
+    pull ? ['--depth', '50'] : ['--depth', '50', '--branch', repoRef.ref],
+  );
   const repoGit = simpleGit(dir);
+  if (pull) {
+    await repoGit.fetch(['--depth', '50', 'origin', pull.refspec]);
+    await repoGit.checkout(pull.branch);
+  }
   await repoGit.addConfig('user.name', process.env.FORGE_DISPLAY_NAME || 'ShipIT Forge');
   await repoGit.addConfig('user.email', process.env.FORGE_GIT_EMAIL || 'forge@users.noreply.github.com');
   return {
@@ -49,6 +63,20 @@ export async function cloneRepo(repoRef: RepoRef, token: string): Promise<Worksp
       await fs.rm(dir, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * The refspec that fetches a pull request's head into a local branch, or null
+ * when there is no pull request. The number is checked, not trusted: it ends
+ * up in a git argument.
+ */
+export function pullRefspec(pullNumber: number | undefined): { refspec: string; branch: string } | null {
+  if (pullNumber === undefined) return null;
+  if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
+    throw new Error(`not a pull request number: ${String(pullNumber)}`);
+  }
+  const branch = `forge-pr-${pullNumber}`;
+  return { refspec: `pull/${pullNumber}/head:${branch}`, branch };
 }
 
 /** Create and check out a new branch in the workspace. */

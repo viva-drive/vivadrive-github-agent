@@ -10,6 +10,9 @@ import type { OctokitLike } from '../../src/github/pr.js';
 
 const usage = { inputTokens: 1, outputTokens: 1 };
 
+/** Every ref a fake workspace was asked to clone, in order. */
+const clonedRefs: import('../../src/github/workspace.js').RepoRef[] = [];
+
 /** A fake workspace backed by a real temp dir (so the agent's file tools work) but no git/network. */
 function fakeWorkspace(seed: Record<string, string>): {
   port: WorkspacePort;
@@ -22,7 +25,8 @@ function fakeWorkspace(seed: Record<string, string>): {
   const ranges: string[] = [];
   let dir = '';
   const port: WorkspacePort = {
-    async clone() {
+    async clone(repoRef) {
+      clonedRefs.push(repoRef);
       dir = await fs.mkdtemp(path.join(os.tmpdir(), 'forge-int-'));
       for (const [p, content] of Object.entries(seed)) {
         await fs.mkdir(path.dirname(path.join(dir, p)), { recursive: true });
@@ -182,8 +186,11 @@ describe('handlePrReview (integration)', () => {
       workspace: ws.port,
     };
 
+    clonedRefs.length = 0;
     await handlePrReview(deps, { owner: 'o', repo: 'r', pullNumber: 5 });
 
+    // The review checks out refs/pull/5/head, so a PR from a fork can be reviewed too.
+    expect(clonedRefs.at(-1)?.pullNumber).toBe(5);
     expect(calls.reviews).toHaveLength(1);
     const review = calls.reviews[0];
     expect(review.event).toBe('REQUEST_CHANGES'); // critical finding present
