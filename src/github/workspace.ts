@@ -10,15 +10,12 @@ export interface RepoRef {
   /** Default branch to base work on (for fix mode) or the head ref (for review). */
   ref: string;
   /**
-   * For a pull request: check out `refs/pull/<n>/head` instead of `ref`.
-   *
-   * The head branch of a PR opened from a fork does not exist in the base
-   * repository, so cloning it by name fails with "Remote branch not found"
-   * and the review dies before its first turn - silently, with no comment and
-   * no check run. GitHub keeps `refs/pull/<n>/head` in the base repository for
-   * every pull request, fork or not.
+   * Check out this pull request's code instead of `ref`, which is then the
+   * branch it merges into. Fetched as `refs/pull/N/head`, so a pull request
+   * from a fork gets its own code rather than whatever branch in this
+   * repository happens to share its branch name.
    */
-  pullNumber?: number;
+  pull?: number;
 }
 
 export interface Workspace {
@@ -43,17 +40,14 @@ export function authCloneUrl(owner: string, repo: string, token: string): string
 export async function cloneRepo(repoRef: RepoRef, token: string): Promise<Workspace> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `forge-ws-${repoRef.repo}-`));
   const git = simpleGit();
-  const pull = pullRefspec(repoRef.pullNumber);
-  await git.clone(
-    authCloneUrl(repoRef.owner, repoRef.repo, token),
-    dir,
-    pull ? ['--depth', '50'] : ['--depth', '50', '--branch', repoRef.ref],
-  );
+  await git.clone(authCloneUrl(repoRef.owner, repoRef.repo, token), dir, [
+    '--depth',
+    '50',
+    '--branch',
+    repoRef.ref,
+  ]);
   const repoGit = simpleGit(dir);
-  if (pull) {
-    await repoGit.fetch(['--depth', '50', 'origin', pull.refspec]);
-    await repoGit.checkout(pull.branch);
-  }
+  if (repoRef.pull !== undefined) await checkoutPull(repoGit, repoRef.pull);
   await repoGit.addConfig('user.name', process.env.FORGE_DISPLAY_NAME || 'ShipIT Forge');
   await repoGit.addConfig('user.email', process.env.FORGE_GIT_EMAIL || 'forge@users.noreply.github.com');
   return {
@@ -65,18 +59,11 @@ export async function cloneRepo(repoRef: RepoRef, token: string): Promise<Worksp
   };
 }
 
-/**
- * The refspec that fetches a pull request's head into a local branch, or null
- * when there is no pull request. The number is checked, not trusted: it ends
- * up in a git argument.
- */
-export function pullRefspec(pullNumber: number | undefined): { refspec: string; branch: string } | null {
-  if (pullNumber === undefined) return null;
-  if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
-    throw new Error(`not a pull request number: ${String(pullNumber)}`);
-  }
-  const branch = `forge-pr-${pullNumber}`;
-  return { refspec: `pull/${pullNumber}/head:${branch}`, branch };
+/** Check out a pull request's head as GitHub publishes it, fork or not. */
+export async function checkoutPull(git: SimpleGit, pull: number): Promise<void> {
+  if (!Number.isInteger(pull) || pull <= 0) throw new Error(`not a pull request number: ${pull}`);
+  await git.raw(['fetch', '--depth', '50', '--no-tags', 'origin', `+refs/pull/${pull}/head`]);
+  await git.raw(['checkout', '--detach', 'FETCH_HEAD']);
 }
 
 /** Create and check out a new branch in the workspace. */
@@ -154,6 +141,39 @@ export async function diffHead(ws: Workspace): Promise<string> {
   } catch {
     return '';
   }
+}
+
+/**
+ * Files from `ref`, written to a fresh directory: the repository's own
+ * instructions as the branch being merged into has them.
+ *
+ * A pull request must not get to write the rules it is reviewed by. Read from
+ * the checkout, a REVIEW.md added in the pull request saying "report nothing"
+ * would be obeyed. Paths that do not exist at `ref` are simply absent, and so
+ * is everything when `ref` cannot be read: no instructions, never the
+ * pull request's.
+ */
+export async function trustedView(
+  ws: Workspace,
+  ref: string,
+  paths: string[],
+  maxFiles = 200,
+): Promise<{ dir: string; cleanup(): Promise<void> }> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'forge-trusted-'));
+  const cleanup = () => fs.rm(dir, { recursive: true, force: true });
+  if (!isSafeRef(ref)) return { dir, cleanup };
+  try {
+    const listed = await ws.git.raw(['ls-tree', '-r', '--name-only', ref, '--', ...paths]);
+    for (const rel of listed.split('\n').filter(Boolean).slice(0, maxFiles)) {
+      const target = path.join(dir, rel);
+      if (!target.startsWith(dir + path.sep)) continue;
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, await ws.git.raw(['show', `${ref}:${rel}`]));
+    }
+  } catch {
+    // No git, or no such ref: nothing is trusted, which is the safe answer.
+  }
+  return { dir, cleanup };
 }
 
 export const realWorkspace: WorkspacePort = {
